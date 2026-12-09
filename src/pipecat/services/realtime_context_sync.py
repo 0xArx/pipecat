@@ -181,6 +181,11 @@ class RealtimeContextSync(BaseObject):
       the bot has played the speech queued ahead of it. To have the model
       answer now, interrupt the bot first.
 
+    Some providers answer a function call result by themselves, without being
+    asked. A service with such a provider says so when it creates this class
+    (``function_call_results_await_response=False``), and a result then leaves
+    nothing for ``on_request_response`` to ask about.
+
     What the service does: this class decides what each frame means for the
     provider's conversation. It leaves the provider-specific part, the actual
     sending, to the service, which it asks to act through the events below.
@@ -219,13 +224,17 @@ class RealtimeContextSync(BaseObject):
             ...
     """
 
-    def __init__(self, **kwargs):
+    def __init__(self, *, function_call_results_await_response: bool = True, **kwargs):
         """Initialize the context sync.
 
         Args:
+            function_call_results_await_response: Whether the provider waits
+                to be asked before it answers a function call result. False
+                for a provider that answers each result by itself.
             **kwargs: Additional arguments passed to the parent class.
         """
         super().__init__(**kwargs)
+        self._function_call_results_await_response = function_call_results_await_response
         self._context: LLMContext | None = None
         # The context as an LLMContextRealtimePreSeedFrame brought it, to work
         # out a change that passes before the session is seeded.
@@ -452,7 +461,8 @@ class RealtimeContextSync(BaseObject):
         await self._call_event_handler("on_send_function_call_result", frame)
         if frame.properties is None or frame.properties.is_final:
             self._settled_function_calls.add(frame.tool_call_id)
-        self._awaiting_response = True
+        if self._function_call_results_await_response:
+            self._awaiting_response = True
 
     async def handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
         """Tell the provider a function call was cancelled, so it stops waiting for a result.
@@ -687,7 +697,8 @@ class RealtimeContextSync(BaseObject):
         if tool_call_id in self._settled_function_calls:
             return
         if send:
-            self._awaiting_response = True
+            if self._function_call_results_await_response:
+                self._awaiting_response = True
             await self._call_event_handler("on_settle_function_call", tool_call_id, result)
         self._settled_function_calls.add(tool_call_id)
 

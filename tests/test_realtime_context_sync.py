@@ -163,6 +163,19 @@ class RealtimeContextSyncTests(unittest.IsolatedAsyncioTestCase):
         await self.context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
         self.assertEqual(self.fired, [])
 
+    async def test_a_result_the_provider_answers_by_itself_awaits_no_response(self):
+        context_sync = RealtimeContextSync(function_call_results_await_response=False)
+        context = LLMContext()
+        await context_sync.handle_context(context, FrameDirection.DOWNSTREAM)
+
+        await context_sync.handle_function_call_result(_result_frame())
+        self.assertFalse(context_sync.awaiting_response)
+
+        # Nor does a result the context sync finds in the context and sends.
+        context.add_message(_tool_result("call_2", "sunny"))
+        await context_sync.handle_context(context, FrameDirection.UPSTREAM)
+        self.assertFalse(context_sync.awaiting_response)
+
     async def test_a_cancelled_call_is_settled_without_awaiting_a_response(self):
         context = await self._seed()
         await self.context_sync.handle_function_call_cancel(
