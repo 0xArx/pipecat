@@ -38,6 +38,7 @@ from pipecat.frames.frames import (
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMContextRealtimeMessageWrittenFrame,
     LLMContextRealtimePreSeedFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -63,6 +64,7 @@ from pipecat.processors.aggregators import async_tool_messages
 from pipecat.processors.aggregators.llm_context import (
     LLMContext,
     LLMContextMessage,
+    LLMStandardMessage,
     standard_message_text,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
@@ -324,7 +326,10 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         # Keeps the API's conversation in sync with appended messages and
         # function call results as their frames pass, and says when the
         # assistant aggregator wants a response. It asks this service to act
-        # through the `_on_context_sync_*` handlers.
+        # through the `_on_context_sync_*` handlers. The API removes an item
+        # by id but can't put one at the start of the conversation, so this
+        # service handles `on_delete_provider_item` and leaves
+        # `on_insert_message` unhandled.
         self._context_sync = RealtimeContextSync()
         self._context_sync.add_event_handler("on_seed_session", self._on_context_sync_seed_session)
         self._context_sync.add_event_handler(
@@ -338,6 +343,9 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         )
         self._context_sync.add_event_handler(
             "on_request_response", self._on_context_sync_request_response
+        )
+        self._context_sync.add_event_handler(
+            "on_delete_provider_item", self._on_context_sync_delete_provider_item
         )
 
         self._session_id: str | None = None
@@ -641,6 +649,8 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
             await self._handle_context(frame.context, direction)
         elif isinstance(frame, LLMContextRealtimePreSeedFrame):
             self._context_sync.handle_pre_seed_context(frame)
+        elif isinstance(frame, LLMContextRealtimeMessageWrittenFrame):
+            self._context_sync.handle_message_written(frame)
         elif isinstance(frame, InputAudioRawFrame):
             if not self._audio_input_paused:
                 await self._send_user_audio(frame)
@@ -712,12 +722,17 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
             message = async_tool_messages.build_intermediate_result_message(
                 frame.tool_call_id, result
             )
-            await self._send_message_item(cast(str, message.get("content", "")))
+            await self._send_function_call_message(frame.tool_call_id, message)
         elif frame.tool_call_id in self._open_function_calls:
             await self._send_tool_result(frame.tool_call_id, result)
         else:
             message = async_tool_messages.build_final_result_message(frame.tool_call_id, result)
-            await self._send_message_item(cast(str, message.get("content", "")))
+            await self._send_function_call_message(frame.tool_call_id, message)
+
+    async def _send_function_call_message(self, tool_call_id: str, message: LLMStandardMessage):
+        """Put a message about a function call into the conversation, as one of the call's items."""
+        item_id = await self._send_message_item(cast(str, message.get("content", "")))
+        self._context_sync.record_function_call_provider_item(item_id, tool_call_id)
 
     async def _handle_function_call_cancel(self, frame: FunctionCallCancelFrame):
         """Settle a cancelled call, so the API isn't left waiting on it."""
@@ -731,8 +746,11 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         """Settle a function call with a result, as the context sync asks."""
         await self._send_tool_result(tool_call_id, result)
 
-    async def _send_message_item(self, text: str, role: str = "user"):
-        """Put text into the conversation for the model to take in, without answering it."""
+    async def _send_message_item(self, text: str, role: str = "user") -> str:
+        """Put text into the conversation for the model to take in, without answering it.
+
+        Returns the id of the item.
+        """
         # An assistant message's text is output_text. Any other message's is
         # input_text.
         content_type = "output_text" if role == "assistant" else "input_text"
@@ -745,6 +763,7 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         # that as the model starting a response.
         self._messages_added_manually[item.id] = True
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+        return item.id
 
     async def _handle_context(self, context: LLMContext, direction: FrameDirection):
         """Handle LLM context updates."""
@@ -781,6 +800,9 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
     ):
         """Put messages into the conversation as items, as the context sync asks.
 
+        The context sync is told which item stands for each message. A message
+        with no text gets no item.
+
         Before the session's conversation is set up, nothing is sent: the setup
         sends the context sync's current context, which holds the messages.
         """
@@ -791,24 +813,32 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
             if not text:
                 continue
             role = message.get("role") if isinstance(message, dict) else None
-            await self._send_message_item(text, role="assistant" if role == "assistant" else "user")
+            item_id = await self._send_message_item(
+                text, role="assistant" if role == "assistant" else "user"
+            )
+            self._context_sync.record_provider_item(item_id, [message])
 
     async def _handle_messages_update(self, frame: LLMMessagesUpdateFrame):
-        """Have the context sync carry an update's changes to the context.
+        """Have the context sync carry an update's changes to the API's conversation and the context.
 
-        This service makes no removals or insertions in the API's
-        conversation, so the conversation stays as it is and the context sync
-        logs a warning that says so.
+        The context sync makes an update that only removes messages in the
+        API's conversation. One that inserts messages changes the context
+        only, and the context sync logs a warning that says so.
         """
         await self._context_sync.handle_messages_update(frame)
 
     async def _handle_messages_transform(self, frame: LLMMessagesTransformFrame):
-        """Have the context sync carry a transform's changes to the context.
+        """Have the context sync carry a transform's changes to the API's conversation and the context.
 
-        The API's conversation stays as it is, as for an update (see
-        :meth:`_handle_messages_update`).
+        As for an update (see :meth:`_handle_messages_update`).
         """
         await self._context_sync.handle_messages_transform(frame)
+
+    async def _on_context_sync_delete_provider_item(
+        self, context_sync: RealtimeContextSync, item_id: str
+    ):
+        """Delete an item from the conversation, as the context sync asks."""
+        await self.delete_conversation_item(item_id)
 
     #
     # WebSocket communication
@@ -1025,6 +1055,10 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
                     or "truncat" in msg
                 ):
                     logger.debug(f"{self} {evt.error.message}")
+                elif "item not found" in msg:
+                    # The API refused one change to the conversation, and
+                    # the session carries on.
+                    logger.warning(f"{self} {evt.error.message}")
                 else:
                     await self._handle_evt_error(evt)
                     return
@@ -1123,6 +1157,7 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
     async def _handle_evt_conversation_item_added(self, evt):
         """Handle conversation.item.added event."""
         if evt.item.type == "function_call":
+            self._context_sync.record_function_call_provider_item(evt.item.id, evt.item.call_id)
             # Track this function call for when arguments are completed
             # Only add if not already tracked (prevent duplicates)
             if evt.item.call_id not in self._pending_function_calls:
@@ -1157,10 +1192,9 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         # Only push transcription if we have actual text (not empty or just whitespace)
         transcript = evt.transcript.strip() if evt.transcript else ""
         if transcript:
-            await self.push_frame(
-                TranscriptionFrame(transcript, "", time_now_iso8601(), result=evt),
-                FrameDirection.UPSTREAM,
-            )
+            frame = TranscriptionFrame(transcript, "", time_now_iso8601(), result=evt)
+            frame.realtime_provider_item_id = evt.item_id
+            await self.push_frame(frame, FrameDirection.UPSTREAM)
 
     async def _handle_evt_response_done(self, evt):
         """Handle response.done event."""
@@ -1202,15 +1236,16 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
     async def _handle_evt_audio_transcript_delta(self, evt):
         """Handle audio transcript delta event."""
         if evt.delta:
-            await self._push_output_transcript_text_frames(evt.delta)
+            await self._push_output_transcript_text_frames(evt.delta, evt.item_id)
 
     async def _handle_evt_text_delta(self, evt):
         """Handle text-mode output deltas (``response.*.text.delta``)."""
         if evt.delta:
             frame = LLMTextFrame(evt.delta)
+            frame.realtime_provider_item_id = evt.item_id
             await self.push_frame(frame)
 
-    async def _push_output_transcript_text_frames(self, text: str):
+    async def _push_output_transcript_text_frames(self, text: str, item_id: str):
         # In a typical "cascade" LLM + TTS setup, LLMTextFrames would not
         # proceed beyond the TTS service. Therefore, since a speech-to-speech
         # service like Grok Realtime combines both LLM and TTS functionality,
@@ -1222,11 +1257,13 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
         # Push LLMTextFrame
         llm_text_frame = LLMTextFrame(text)
         llm_text_frame.append_to_context = False
+        llm_text_frame.realtime_provider_item_id = item_id
         await self.push_frame(llm_text_frame)
 
         # Push TTSTextFrame
         tts_text_frame = TTSTextFrame(text, text_type=TextType.SENTENCE)
         tts_text_frame.includes_inter_frame_spaces = True
+        tts_text_frame.realtime_provider_item_id = item_id
         await self.push_frame(tts_text_frame)
 
     async def _handle_evt_function_call_arguments_done(self, evt):
@@ -1318,10 +1355,13 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
             self._log_llm_conversation_setup(context)
 
             llm_invocation_params = await adapter.get_llm_invocation_params(context)
-            for item in llm_invocation_params["messages"]:
+            for item, messages in zip(
+                llm_invocation_params["messages"], llm_invocation_params["item_messages"]
+            ):
                 evt = events.ConversationItemCreateEvent(item=item)
                 self._messages_added_manually[evt.item.id] = True
                 await self.send_client_event(evt)
+                self._context_sync.record_provider_item(item.id, messages)
             self._context_sync.conversation_set_up()
 
             await self._send_session_update()
@@ -1372,3 +1412,4 @@ class GrokRealtimeLLMService(LLMService[GrokRealtimeLLMAdapter]):
             output=result,
         )
         await self.send_client_event(events.ConversationItemCreateEvent(item=item))
+        self._context_sync.record_function_call_provider_item(item.id, tool_call_id)
